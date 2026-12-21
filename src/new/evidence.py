@@ -50,7 +50,7 @@ def _render_screen_png(rows, path):
     if not _PIL:
         return None
     try:
-        font = _load_font(16)
+        font = _load_font(20)   # bigger render -> crisp when scaled into the doc
         try:
             cw = int(font.getlength("M"))
         except Exception:
@@ -119,7 +119,8 @@ class WordEvidence:
         cell.add_paragraph().add_run(f"{self._shot_seq}_{tag}").bold = True
         cell.add_paragraph().add_run(description).italic = True
         if png:
-            cell.add_paragraph().add_run().add_picture(png, width=Inches(6.2))
+            # fit the image inside the Screenshots cell so the full 80 columns show
+            cell.add_paragraph().add_run().add_picture(png, width=Inches(5.0))
         else:
             self._mono(cell.add_paragraph(), self.term.screen_text())
 
@@ -151,8 +152,15 @@ class WordEvidence:
     # ---- internals -------------------------------------------------------
     def _new_step_table(self, title, expected):
         self._step_no += 1
+        self.doc.add_paragraph()   # spacer so each step is a separate block (tables don't merge)
         t = self.doc.add_table(rows=3, cols=2)
         t.style = "Table Grid"
+        t.autofit = False
+        t.allow_autofit = False
+        # narrow label column, wide value/screenshots column (so images aren't clipped)
+        for row in t.rows:
+            row.cells[0].width = Inches(1.4)
+            row.cells[1].width = Inches(5.3)
         t.rows[0].cells[0].text = f"Step {self._step_no}"
         t.rows[0].cells[1].text = title
         t.rows[1].cells[0].text = "Step - Expected Result"
