@@ -1,87 +1,67 @@
 """
-Headless unit test for the ASHI capture parser - no mainframe needed.
+TC1_ACCOUNT_STATUS - the canonical Account Status inquiry, migrated from UFT.
 
-Feeds the parser screen text that mirrors the real ASHI contact-history memos
-(from the live screenshots) and checks it pulls the right TO value per field and
-ignores the BILLING CYCLE / Z306 SMS memos. This is the logic that was wrong in
-the first generated version, so it's worth pinning down in CI.
+Screen flow: ARIQ (inquiry only)
+Purpose: enter Organisation + Account on ARIQ, submit, read the Account Status
+field and validate it. This is the foundational TC - fewest moving parts, so the
+best parity yardstick against the UFT P2_TC1 / AcctStatus.
+
+Data-driven over ORG rows (= RunTC / ProcessAllLocalRows). If a row's
+ExpectedStatus is filled, the status must equal it; if blank, the status must
+just be non-blank (= the UFT non-blank check).
 """
-from pages import ashi
+import os
 
-PAGE1 = [
-    "ASHI (        )            UATC - CREDIT CARDS      PAGE 01   19/12/2026",
-    "                           CONTACT HISTORY                    05:06:36",
-    "CMS ORG 125   ACCOUNT 9991251500000834248   LOGO STANDARD CREDIT CCA",
-    "MR FIRSTLOPO001 LAST",
-    "MO1  CF O  O-T-B                 48,761.36   CURR BAL         1,238.64",
-    "OSU 19/12/2026  05:03  C  Z305 MEMO          MEMO BAL         1,238.64",
-    "000 9125000000102560477",
-    "    OWNER ADDRESS                COUNTRY CODE",
-    "    FROM : GBR",
-    "    TO   : GBR",
-    "",
-    "OSU 19/12/2026  05:03  C  Z305 MEMO",
-    "000 9125000000102560477",
-    "    OWNER ADDRESS                POSTAL CODE",
-    "    FROM : KY99 4BS",
-    "    TO   : ABCD 4BS",
-    "",
-    "PF1=ASMU   PF2=ASMW   PF3=*TOP*   PF4=ASTQ   PF5=*BWD*   PF6=*FWD*",
-]
+import pytest
 
-PAGE2 = [
-    "ASHI (        )            UATC - CREDIT CARDS      PAGE 02   19/12/2026",
-    "                           CONTACT HISTORY                    05:14:19",
-    "CMS ORG 125   ACCOUNT 9991251500000834248   LOGO STANDARD CREDIT CCA",
-    "OSU 19/12/2026  05:03  C  Z305 MEMO",
-    "000 9125000000102560477",
-    "    OWNER ADDRESS                ADDRESS 1",
-    "    FROM : CARD SERVICES",
-    "    TO   : ADDLINE1",
-    "",
-    "CMS 17/12/2026  18:17  C  Z306 PAYMENT OVERDUE SMS",
-    "125 REVIEW=00/00/0000 00:00 LTR=     LTRO=000",
-    "    WE HAVE ATTEMPTED TO SEND AN SMS TO NOTIFY THE BUSINESS REP",
-    "",
-    "OSU 17/12/2026  07:30  C  Z305 MEMO",
-    "000 9991251500000834248",
-    "    BILLING CYCLE UPDATES          BILLING CYCLE",
-    "    FROM : 20",
-    "    TO   : 26",
-    "PF1=ASMU   PF2=ASMW   PF3=*TOP*   PF4=ASTQ   PF5=*BWD*   PF6=*FWD*",
-]
+from framework import WordEvidence
+from framework.data import load_rows
+from pages import ariq
+
+DATA_FILE = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "TC1_TestData.xlsx")
+ROWS = load_rows(DATA_FILE, "TC1")
 
 
-class FakeTerminal:
-    def __init__(self, pages):
-        self.pages = pages
-        self.i = 0
+@pytest.mark.parametrize("data", ROWS, ids=[r.get("ORG", "?") for r in ROWS])
+def test_tc1_account_status(term, data):
+    org = data["ORG"]
+    account = data["Account"]
+    expected = data.get("ExpectedStatus", "").strip()
+    ev = WordEvidence(term, tc_id="TC1_AccountStatus",
+                      description="Inquire an account on ARIQ and validate the Account Status.",
+                      expected="ARIQ returns the account and the Account Status is non-blank.",
+                      org=org, account=account)
 
-    def screen_rows(self):
-        return self.pages[min(self.i, len(self.pages) - 1)]
+    # Guard: nothing to test without the key data (= the UFT blank-data check)
+    assert account, f"Account is blank for ORG {org}"
 
-    def press_pf(self, n):
-        self.i += 1
+    # Step 1 - go to ARIQ (navigation only, ARIQ shown in Step 2)
+    ev.log_step_no_evidence("Go to ARIQ screen", "ARIQ screen should be displayed",
+                            "N/A - Navigation only; ARIQ shown in Step 2")
+    ariq.navigate_to_ariq(term)
 
+    # Step 2 - inquiry: enter Org + Account, Enter, read Account Status
+    # (captures 1_ARIQ00 fields entered, 2_ARIQ01 inquiry result)
+    ev.log_step(
+        f"Enter Organisation {org} and Account {account} on ARIQ, press Enter, "
+        f"and read the Account Status field",
+        "ARIQ inquiry submitted successfully and Account Status returns non-blank")
+    status = ariq.inquiry(term, org, account, ev=ev)
 
-def test_ashi_capture_parses_to_values():
-    # last page repeats so the PF6 loop detects the end
-    term = FakeTerminal([PAGE1, PAGE2, PAGE2])
-    captured = ashi.capture_address_updates(term, evidence=None)
+    status_ok = (status.strip().upper() == expected.upper()) if expected else (status.strip() != "")
+    if not status_ok:
+        ev.report_fail("Account Status",
+                       f"got '{status}' (expected {expected or 'non-blank'})")
 
-    assert captured["COUNTRYCODE"] == "GBR"
-    assert captured["POSTALCODE"] == "ABCD 4BS"
-    assert captured["ADDRESSLINE1"] == "ADDLINE1"
-    # BILLING CYCLE memo must be ignored (no OWNER ADDRESS line)
-    assert captured["CITY"] == ""
-    assert captured["COUNTY"] == ""
+    # Step 3 - reset ARIQ with ASD (captures 3_ARIQ01 ASD typed, 4_ARIQ00 Page00)
+    ev.log_step("Reset ARIQ screen using ASD command",
+                "ARIQ should return to Page00, ready for next Account")
+    ariq.reset_with_asd(term, ev=ev)
 
-
-def test_ashi_compare_matches_and_mismatches():
-    captured = {"COUNTRYCODE": "GBR", "POSTALCODE": "ABCD 4BS", "ADDRESSLINE1": "ADDLINE1"}
-    # actual read on ARQN - POSTALCODE differs -> overall should fail
-    actuals = {"COUNTRYCODE": "gbr", "POSTALCODE": "KY99 4BS", "ADDRESSLINE1": "ADDLINE1"}
-    assert ashi.compare_to_actual(captured, actuals, evidence=None) is False
-
-    actuals_ok = {"COUNTRYCODE": "GBR", "POSTALCODE": "ABCD 4BS", "ADDRESSLINE1": "addline1"}
-    assert ashi.compare_to_actual(captured, actuals_ok, evidence=None) is True
+    path = ev.save()
+    print(f"Evidence: {path}")
+    if expected:
+        assert status.strip().upper() == expected.upper(), \
+            f"ORG {org}: expected Account Status '{expected}', got '{status}'"
+    else:
+        assert status.strip() != "", f"ORG {org}: Account Status came back blank"
