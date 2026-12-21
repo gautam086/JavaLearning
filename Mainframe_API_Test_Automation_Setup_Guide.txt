@@ -1,0 +1,244 @@
+Mainframe + API Test Automation — Setup Guide
+(pytest + py3270)
+
+Dec 22, 2026 · @Gautam Manda
+
+
+OVERVIEW & ARCHITECTURE
+
+One test runner — pytest — drives everything. For the mainframe it calls py3270; for the new team’s OpenAPI it calls Playwright or httpx. Playwright never touches the green screen, and cannot: it speaks only HTTP and browser, never tn3270. So the two worlds share one runner and one set of outputs, with a different library under each.
+
+Architecture — one runner, two libraries
+
+                         +------------------+
+                         |      pytest      |
+                         | runner / batch   |
+                         |     runner       |
+                         +--------+---------+
+                                  |
+                  +---------------+---------------+
+                  |                               |
+          +-------v-------+               +-------v-----------+
+          |    py3270     |               | Playwright / httpx |
+          +-------+-------+               +-------+-----------+
+                  |                               |
+          +-------v-------+               +-------v-----------+
+          | ws3270 /      |               | OpenAPI services  |
+          | s3270 emulator|               | / web application |
+          +-------+-------+               +-------------------+
+                  |
+          +-------v-------+
+          | Mainframe 3270|
+          | FirstVision / |
+          | VisionPLUS    |
+          +---------------+
+
+          pytest produces shared outputs:
+          - Word evidence document
+          - Excel write-back
+          - pytest-html report
+
+On every test the runner produces the same shared outputs: a Word evidence document (UFT-style), an Excel write-back, and a pytest-html report. A team with both OpenAPI and mainframe can therefore run everything from a single pytest command and one CI job.
+
+PRE-REQUISITES
+
+You need these on the machine that will run the tests:
+
+- Python 3.10+ (use the version your platform team standardises on).
+- VS Code with the Python extension — gives you a step debugger, which replaces UFT’s built-in debugger.
+- The x3270 / wc3270 emulator suite — the terminal emulator py3270 drives. Install covered in the next section.
+- Access to the internal pip mirror so pip install resolves packages.
+- Mainframe connection details: hostname, port, and the TLS certificate common name (CN). How to get these is covered below — do not hard-code or paste them anywhere.
+- A signon ID for the environment, and, if the flow uses one-time passcodes, the 2FA seed for that ID.
+
+
+INSTALL THE 3270 EMULATOR
+
+py3270 does not talk to the mainframe itself — it drives a script-controlled 3270 emulator from the x3270 suite. On Windows that is wc3270, which ships ws3270.exe, the headless, script-driven emulator the tests use.
+
+1. Install wc3270 (the Windows build of x3270).
+2. Add its install folder to PATH, or note the full path to ws3270.exe so you can point py3270 at it.
+3. Verify from a terminal:
+
+   ws3270 --version
+
+This is the only non-Python install. Everything else comes from pip. On Linux/macOS the equivalent package is x3270 (gives s3270).
+
+
+GATHER THE CONNECTION DETAILS
+
+Three values connect you to the mainframe: hostname, port (TLS is almost always 992), and the certificate common name (CN) the TLS handshake must match. You read the CN straight from the server with openssl — the same way we did for the Robot Framework setup — so nobody has to look it up or copy it from a config screen.
+
+From a command prompt that can reach the host:
+
+   echo | openssl s_client -connect YOUR_HOST:992 2>nul | openssl x509 -noout -subject
+
+The subject= line it prints contains CN = <something>. That CN value is your certificate name. Write all three down for the next step — in your .env, never in the repo, a doc, or a chat. Treat the hostname and CN as sensitive system information.
+
+
+CONFIGURE SECRETS (.env)
+
+The framework reads every environment-specific value from the process environment, with a gitignored .env file as the convenient local source (loaded by python-dotenv). Nothing sensitive is committed. A .env.example in the repo lists the keys with blank values as a template.
+
+Example .env values:
+
+   MF_HOST=your.host.here
+   MF_CERTNAME=CN.FROM.OPENSSL
+   MF_PORT=992
+   MF_CODEPAGE=cp1146
+   MF_SIGNON_ID=your_id
+   MF_OTP_SEED=your_2fa_seed
+
+- config.py builds the connect string as L:<host>:<port> (the L: prefix means TLS) and the emulator args as -codepage <cp> -accepthostname <certname>.
+- .env is in .gitignore. The 2FA seed stays only in each person’s own .env; OTPs are generated at runtime with pyotp.
+- If you prefer not to use a file, the same keys set with set (cmd) or export work identically — config.py reads the environment either way.
+
+
+INSTALL PYTHON DEPENDENCIES
+
+From the project root:
+
+   pip install -r requirements.txt
+
+requirements.txt is intentionally unpinned. The internal mirror does not always carry the exact patch version a pin asks for, so pinned installs fail with “No matching distribution found”; unpinned, they resolve to whatever the mirror has. The packages:
+
+- py3270 — drives the 3270 emulator
+- python-dotenv — loads .env
+- pyotp — 2FA one-time passcodes
+- python-docx, pillow — Word evidence with rendered green-screen images
+- openpyxl — Excel read and write-back
+- pytest, pytest-html — runner and HTML report
+
+Add playwright (plus playwright install) only when you start on the OpenAPI/web side. If py3270 is ever missing from the mirror, it is pure Python and can be vendored into the repo as a fallback.
+
+
+PROJECT LAYOUT
+
+firstvision-pytest/
+  framework/       reusable engine (not test-specific)
+    config.py      reads env/.env; builds connect string + emulator args
+    terminal.py    py3270 wrapper: set_field, read_field, press_pf, screen_text ...
+    session.py     connects and brings you to the start screen (no signon baked in)
+    screens.py     field_id -> (row, col, length) coordinate maps per screen
+    data.py        Excel read + write_result() write-back
+    evidence.py    UFT-style Word evidence (header table, per-step blocks, images)
+  pages/           one module per screen (the page objects)
+    ariq.py        navigate / inquiry / reset, etc.
+  tests/           the test cases themselves
+    test_tc1_account_status.py
+    conftest.py    cfg + term fixtures
+  enumerate_fields.py  helper: prints a screen's input-field coordinates
+  smoke_connect.py     helper: connect and print the screen
+  .env / .env.example / .gitignore / pytest.ini / requirements.txt
+
+The split is deliberate: framework/ is the engine the whole team shares, pages/ are screen objects, and tests/ hold only the test logic — the same separation of concerns as the UFT framework (.qfl libraries vs TC functions).
+
+
+SMOKE-TEST THE CONNECTION
+
+Before writing any test, prove the machine can reach and authenticate to the mainframe.
+
+smoke_connect.py connects with your .env values and prints the first screen:
+
+   python smoke_connect.py
+
+Success looks like the host’s welcome screen printed to the terminal. If you see that, TLS, the certificate name, and the codepage are all correct. Common failures:
+
+- Handshake / cert errors — the MF_CERTNAME doesn’t match the server CN. Re-run the openssl command from the earlier step.
+- Connection refused / timeout — wrong host or port, or the machine has no network route to the host.
+- Garbled characters — wrong codepage (should be cp1146).
+
+Keep the host name out of screenshots — the emulator title bar shows it; crop it before sharing anything.
+
+
+MAP SCREEN FIELD COORDINATES
+
+UFT addressed fields by name; py3270 addresses them by (row, column). For each screen a test touches, you record the coordinates once in screens.py. enumerate_fields.py does the discovery for you — it prints the live screen with a column ruler and lists every input field’s starting position (1-based, the same basis terminal.py uses):
+
+   python enumerate_fields.py
+
+Navigate the emulator to the screen you want, run it, and read off the coordinates. Then add them to the relevant map in screens.py, e.g.:
+
+   ARIQ_COMMAND_FIELD = (1, 9, 4)  # row, col, length
+   ARIQ_ORG_FIELD = (4, 22, 3)
+   ARIQ_ACCOUNT_FIELD = (4, 38, 19)
+
+Some fields (like a status that only appears after an inquiry) need a second run once the result screen is showing. Do this once per screen and every test can reuse the map.
+
+
+RUN THE TESTS
+
+Run everything, or one file, from the project root:
+
+   pytest
+   pytest tests/test_tc1_account_status.py -v
+
+Manual signon. The framework deliberately does not bake credentials into tests. If you want to sign on by hand (useful while building), set MANUAL_SIGNON=1 and START_SCREEN_MARKER=<text on your start screen> in .env; the session pauses for you to sign on, then continues once it sees that marker. Because the pause needs the console, run with -s:
+
+   pytest tests/test_tc1_account_status.py -s
+
+Debugging. This stack has a far better debugger than UFT: VS Code. Set breakpoints in the test or a page object, add a pytest debug config in .vscode/launch.json, and step through line by line, inspecting the live screen and variables. That is how we found the TC1 field-coordinate issue.
+
+A passing run writes the Word evidence, updates the Excel row, and shows green in pytest / the HTML report.
+
+
+EXCEL-DRIVEN EXECUTION (TESTPACK)
+
+Test selection is driven from Excel the COEUFT way, across two sheets with two different matches — no code change to choose a run.
+
+The test case names both its Testcase_ID and its local sheet explicitly — the sheet is not derived from the name. In UFT that is RunTC("TC1_AccountStatus", "ReadARQBScreen"); in pytest it is two constants at the top of the test:
+
+   TESTCASE_ID = "TC1_AccountStatus"  # filters the global TestPack (tcName)
+   DATA_SHEET = "ReadARQBScreen"       # this case's local data sheet (localSheetName)
+
+1. Global TestPack sheet (the driver — what runs).
+
+The framework reads only Testcase_ID, ORG, Execute, DataSets (Result and the time columns belong to the batch runner and are ignored).
+
+Matched on Testcase_ID + ORG + Execute = Y to give the selected DataSets (a CSV of DataSetIDs):
+
+   Testcase_ID          ORG    Execute    DataSets
+   TC1_AccountStatus    125    Y          DS01,DS03
+   TC1_AccountStatus    198    N          DS02
+   TC1_AccountStatus    300    Y
+
+2. Local data sheet — the sheet the test case named (e.g. ReadARQBScreen), one per case.
+
+Rows matched on ORG + DataSetID only — never on Testcase_ID:
+
+   Organisation    DataSetID    Account    ExpectedStatus
+   125             DS01         ...        D
+   125             DS02         ...        A
+   125             DS03         ...        ...
+
+Selection chain: Testcase_ID -> ORG -> DataSetID -> matching rows.
+
+For ORG 125 the global pack selects DS01,DS03, so the local sheet runs DS01 and DS03 (not DS02); ORG 198 is skipped; ORG 300 has blank DataSets, so every 300 row runs.
+
+A local row’s DataSetID may list several IDs (e.g. DS03,DS09); the row runs if any one of them is selected (AnyInCsvList). Column names follow the UFT fallbacks — ORG is Organisation or Org, account is Account or PrimaryAccount — and matching is case-insensitive. A P2_ sheet with no DataSets selected is treated as an error (DataSetIDs are mandatory there).
+
+Phase: a local sheet whose name starts with P2_ is Phase 2 — DataSetID is mandatory. Otherwise Phase 1 — DataSetID is optional (blank DataSets = all rows for the ORG). Helper: is_phase2(sheet_name).
+
+Execution is per ORG (like RunTC looping ORGs), and evidence is one combined Word document per ORG (cwordTemplate) — each account is a step inside it.
+
+The helpers in framework/data.py mirror the UFT ones one-to-one:
+
+   UFT                              framework/data.py
+   GetTestPackORGs                  get_testpack_orgs()
+   GetTestPackDataSets              get_testpack_datasets()
+   InCsvList / AnyInCsvList         in_csv_list() / any_in_csv_list()
+   ProcessAllLocalRows              process_all_local_rows()
+
+Testers edit the global TestPack in Excel to choose what runs; pytest and the batch runner still own pass/fail.
+
+
+SECURITY & COMPLIANCE
+
+The framework code itself is safe to share. The environment-specific and company data is not — keep it out of the repo, out of chats, and out of any external/AI tool:
+
+- Never commit or paste the hostname, port, certificate CN, signon IDs, 2FA seeds, or real test data. They live only in each person’s .env (gitignored) or local environment.
+- Keep host names out of screenshots. The emulator title bar shows the host — crop it before sharing.
+- Move files only through approved channels. Don’t route company code, screenshots, or test data through personal email, personal cloud, USB, or personal repos. Use the channels your platform/security team approves, and don’t bypass monitoring or DLP controls.
+- The 2FA seed is per-user and never shared; OTPs are generated at runtime, never stored.
+
+The golden rule: the engine and page objects are reusable IP the team owns; connection details and data belong to the environment and stay there.
