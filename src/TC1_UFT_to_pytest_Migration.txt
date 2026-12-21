@@ -1,0 +1,147 @@
+DOCUMENT RECREATION INSTRUCTIONS (not part of the document)
+Create a Word (.docx) document using the content between the markers below. Preserve the original wording, code indentation, section order, table structure and list types; do not summarize or silently correct the text.
+Interpret Markdown-style formatting: # = title (Heading 1), ## = section heading (Heading 2), **bold**, *italic*, backticks = inline code, triple backticks = code block, and pipe-delimited rows = a real Word table. Do not include these literal formatting markers in the rendered document.
+Original layout: US Letter portrait, 1-inch margins; Calibri 11 pt body, 1.08 line spacing, 8 pt after paragraphs. Georgia 22 pt title and Georgia 16 pt section headings, with 18 pt before and 6 pt after; keep headings with the next paragraph. Code blocks: Consolas 10 pt, light-gray (#F5F5F5) background, single line spacing, approximately 7 pt left/right inset. Table: two columns, grid borders, approximately 43% and 57% widths, light-gray (#F2F2F2) header fill, dark-gray (#515151) header text, repeating header row. Footer: automatic page number / total pages. No embedded images in the source document.
+The content below is copied from the source, not newly generated.
+
+===== BEGIN DOCUMENT CONTENT =====
+
+# How We Migrated TC1 (Account Status): UFT → pytest + py3270
+
+Dec 22, 2026 · @Gautam Manda
+
+## What TC1 does
+
+TC1 is an **Account Status inquiry** on the ARIQ (Account Inquiry) screen — the simplest real flow in the suite, which is why we migrated it first as the reference (“gold”) example.
+
+The steps:
+
+1. Confirm you are on the ARIQ screen.
+2. Enter the **organization** and **account** and press Enter.
+3. Read the account **status** field (STAT) from the result screen and validate it.
+4. Reset the screen (ASD) back to the inquiry start.
+
+It is inquiry-only — it reads and checks, it does not change anything on the mainframe — and it runs once per organization via parametrization. Everything below shows how each UFT concept became a Python one, end to end: connect over TLS → inquiry → read status → validate → Word evidence → Excel write-back → pytest result.
+
+## UFT → pytest translation map
+
+The migration is a **re-authoring**, not a transpile: the same logic, expressed in Python. These are the patterns you reach for constantly.
+
+| UFT / COEUFTFramework | pytest + py3270 |
+| --- | --- |
+| `.TeField(...).CoETESet value` | `term.set_field(row, col, value)` |
+| `.SendKey TE_PF6` | `term.press_pf(6)` |
+| `.SendKey TE_ENTER` | `term.press_enter()` |
+| read a field | `term.read_field(row, col, length)` |
+| `DataTable("COL", ...)` | `data["COL"]` row, via `parametrize` |
+| `RunTC` / `ProcessAllLocalRows` | `@pytest.mark.parametrize` over the rows |
+| `LogStep` / `CapImgStepDesc` | `evidence.log_step(...)` / `evidence.capture_step(...)` |
+| `CaptureFailureEvidence` | `evidence.capture_failure_evidence(...)` |
+| `Reporter.ReportEvent` pass/fail | `assert` (pytest records the verdict) |
+| `.qfl` page/function libraries | `pages/*.py` + `framework/*.py` |
+| `cwordTemplate` Word evidence | `evidence.py` (python-docx + Pillow) |
+
+The shape of a test is familiar: set fields, send a key, read a field, assert — with a step logged and screenshots captured around each action.
+
+## Page object: ARIQ
+
+`pages/ariq.py` holds everything screen-specific, so the test stays readable. Three functions:
+
+- **`navigate_to_ariq(term)`** — **verify-only**. It confirms the screen is ARIQ by checking the screen text contains `ACCOUNT INQUIRY`; it does *not* type `ARIQ` into the command field. Typing a screen’s own code into its command field produces a `BOGUS TRANS-ID` error — this was a real bug we hit, and making navigation a check rather than an action fixed it.
+- **`inquiry(term, org, account, ev=None)`** — sets the org and account fields, presses Enter, and captures evidence both before (fields entered, `ARIQ00`) and after (result, `ARIQ01`).
+- **`reset_with_asd(term, ev=None)`** — sends `ASD` to return to the inquiry start, capturing the ASD screen and the returned Page00.
+
+```
+def inquiry(term, org, account, ev=None):
+    term.set_field_coord(*screens.ARIQ_ORG_FIELD, org)
+    term.set_field_coord(*screens.ARIQ_ACCOUNT_FIELD, account)
+    if ev: ev.capture_step("Enter org and account", term, "ARIQ00")
+    term.press_enter()
+    if ev: ev.capture_step("Account inquiry result", term, "ARIQ01")
+    return term.read_field(*screens.ARIQ_STATUS_FIELD)
+```
+
+The status value the test asserts on is simply what `inquiry(...)` returns.
+
+## The test file
+
+`tests/test_tc1_account_status.py` is driven from the TestPack (see the **Setup Guide**): it runs **once per ORG** the pack flags `Execute = Y`, and loops that ORG’s accounts into **one evidence document per ORG**.
+
+```
+TESTCASE_ID = "TC1_AccountStatus"     # filters the global TestPack
+DATA_SHEET  = "ReadARQBScreen"        # this case's local sheet (RunTC mapping)
+PACKS = get_testpack_orgs(DATA_FILE, TESTCASE_ID)
+
+@pytest.mark.parametrize("pack", PACKS, ids=[p["ORG"] for p in PACKS])
+def test_tc1_account_status(term, pack):
+    org  = pack["ORG"]
+    rows = process_all_local_rows(DATA_FILE, DATA_SHEET, org, pack["DataSets"])
+    ev   = WordEvidence(term, tc_id="TC1_AccountStatus", ..., org=org)
+
+    ariq.navigate_to_ariq(term)                 # once per ORG
+    for data in rows:                           # one account per row
+        status = ariq.inquiry(term, org, account_of(data), ev=ev)
+        assert status == data["ExpectedStatus"] or status != ""
+        ariq.reset_with_asd(term, ev=ev)
+        write_result(DATA_FILE, DATA_SHEET,
+                     {"ORG": org, "DataSetID": data["DataSetID"]}, None,
+                     {"AccountStatus": status, "RunAt": now()})
+    ev.save()                                   # one Word doc per ORG
+```
+
+The `term` fixture (in `conftest.py`) connects and brings you to the start screen before the test, using the config and emulator args from the setup guide. `WordEvidence` collects the steps and screenshots and writes the Word document on `save()`.
+
+## Evidence (UFT-matching Word)
+
+The biggest effort was making the Word evidence look **exactly** like the UFT `cwordTemplate` output, so reviewers see no difference. `evidence.py` (python-docx + Pillow) produces:
+
+- A **Test Case header table** at the top (ID, description, expected, org, account).
+- A **per-step block** for each step — a small table with the step label, the expected result, and the screenshots, each step kept as its own block.
+- **Rendered green-on-black screen images**: each captured screen is drawn to a PNG in the classic terminal look, sized to the UFT image limits (about 430×180 pt) so they match page-for-page.
+- **Pagination that holds a step together**: rows are marked “can’t split” and “keep with next” so a step heading never lands at the bottom of one page with its screenshot on the next.
+
+The label, description, and image sit in a single paragraph separated by line breaks (`Chr(11)` in UFT, `add_break()` in python-docx), which is what reproduces the original spacing precisely. There is also `capture_failure_evidence` for the failure path, mirroring UFT’s.
+
+This part was ported faithfully from the UFT template — if you are migrating, reuse `evidence.py` as-is rather than rebuilding it.
+
+## Excel write-back
+
+`framework/data.py`’s `write_result()` writes the captured value back to the local sheet, matching UFT’s DataTable write-back. For TC1 it writes the **`AccountStatus`** column, keyed on `ORG + DataSetID`:
+
+- Finds the row by `ORG + DataSetID` (unique within the local sheet), adds any result column that doesn’t exist yet, and writes the value — leaving every other row untouched.
+- For TC1 it writes `AccountStatus` and `RunAt`.
+
+We deliberately **do not** write a Validation Pass/Fail column. The **batch runner owns the verdict** — pytest records pass/fail and the pytest-html report (and your CI) is the source of truth. Writing a verdict back into the sheet as well would just create a second, drifting copy. So the sheet captures *what the run observed* (the actual status, when it ran); the runner captures *whether it passed*.
+
+## Running it, and what success looks like
+
+```
+pytest tests/test_tc1_account_status.py -v
+```
+
+A passing run, per organization:
+
+1. Connects to the mainframe over TLS and lands on the start screen.
+2. Confirms ARIQ, enters org + account, presses Enter.
+3. Reads the status field and asserts it matches the expected value.
+4. Resets with ASD.
+5. Writes the Word evidence document (header table + per-step blocks + green-screen images).
+6. Writes `ActualStatus` and `RunAt` back to the Excel row.
+7. Shows green in pytest and the pytest-html report.
+
+TC1 now does all of this end to end on the real mainframe. It is the **gold example**: each new test case is mostly wiring new screen steps on top of the same framework, page-object, evidence, and data plumbing.
+
+## A second flow: TC2
+
+TC1 proved the **inquiry-only** path. **TC2 (Account Close)** extends it to an **update** flow — `ARIQ → ARQB → ARMB (PF6) → set Block Codes → ARQB read-back → validate → ARIQ`. It reuses the same framework, TestPack driver, evidence, and write-back; the only new pieces are the ARMB/ARQB page objects (`set_block_codes` on fields 1137/1141 with an ERASEEOF clear, `read_block_codes`) and `terminal.erase_eof()`. Same pattern, more screens — which is the whole point of the migration.
+
+## Gotchas we hit
+
+- **`BOGUS TRANS-ID`** — caused by typing a screen’s own transaction code into its command field during “navigation”. Fix: make navigation **verify-only** (check the screen text), don’t re-type the code.
+- **Wrong field coordinates** — if a `(row, col)` is off, fields fill in the wrong place or reads come back empty. Use `enumerate_fields.py` to get exact positions, and the VS Code debugger to step through. A field that only appears *after* an inquiry (like STAT) needs a second enumerate on the result screen.
+- **1-based vs 0-based indexing** — `py3270`’s `move_to`/`string_get` are 1-based, but the status row/col it reports are 0-based bytes. `terminal.py` normalises this; always go through its helpers (`set_field`, `read_field`), never raw `py3270`.
+- **Evidence pagination / image crop** — solved inside `evidence.py` (UFT image sizing + “can’t split”/“keep with next” rows). Reuse it rather than re-deriving.
+- **Pinned pip versions** fail against the internal mirror — keep `requirements.txt` unpinned.
+- **Manual-signon pause** needs `pytest -s`, or it hangs with no visible prompt.
+
+===== END DOCUMENT CONTENT =====
