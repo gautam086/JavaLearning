@@ -1,0 +1,66 @@
+'==============================================================
+' CaptureScreenFields
+' Purpose : Dump EVERY field on the current mainframe screen -
+'           position, length, current value, and whether it is
+'           PROTECTED (read-only/display) or EDITABLE (input).
+'           Writes a text report + pushes each field to Run Results.
+' Params  : screenLabel - e.g. "ASHI.*", "ARMN.*"  (".*" = current)
+'           reportPath  - full path of the .txt report to write
+' Returns : number of fields found
+' Basis   : UFT TE "field id" = buffer offset (row-1)*cols + col
+' Object model : TeWindow > TeScreen > TeField
+'==============================================================
+Function CaptureScreenFields(screenLabel, reportPath)
+    Dim oScr, oFld, rows, cols, pos, found
+    Dim r, c, flen, prot, val, atext, kind, fso, ts
+
+    Set oScr = TeWindow("short name:=A").TeScreen("label:=" & screenLabel)
+    rows = oScr.GetROProperty("row count")
+    cols = oScr.GetROProperty("column count")
+
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    Set ts  = fso.CreateTextFile(reportPath, True)
+    ts.WriteLine "Screen : " & oScr.GetROProperty("label") & _
+                 "  (" & rows & " x " & cols & ")"
+    ts.WriteLine String(100, "-")
+    ts.WriteLine PadR("FieldId",9) & PadR("Row",4) & PadR("Col",4) & _
+                 PadR("Len",4) & PadR("Type",11) & PadR("Label",22) & "Value"
+    ts.WriteLine String(100, "-")
+
+    found = 0
+    For pos = 1 To rows * cols
+        On Error Resume Next
+        Set oFld = Nothing
+        Set oFld = oScr.TeField("field id:=" & pos)
+        If Err.Number = 0 And Not (oFld Is Nothing) Then
+            prot  = oFld.GetROProperty("protected")     ' True = read-only
+            val   = oFld.GetROProperty("value")
+            flen  = oFld.GetROProperty("length")
+            atext = Trim(oFld.GetROProperty("attached text"))
+        End If
+        On Error GoTo 0
+
+        If Not (oFld Is Nothing) Then
+            r = ((pos - 1) \ cols) + 1
+            c = ((pos - 1) Mod cols) + 1
+            If prot Then kind = "PROTECTED" Else kind = "EDITABLE"
+
+            ts.WriteLine PadR(pos,9) & PadR(r,4) & PadR(c,4) & PadR(flen,4) & _
+                         PadR(kind,11) & PadR(Left(atext,20),22) & "[" & val & "]"
+            Reporter.ReportEvent micDone, _
+                "Field " & pos & " (" & kind & ")", _
+                "R" & r & " C" & c & " len " & flen & _
+                " | label=" & atext & " | value=[" & val & "]"
+            found = found + 1
+        End If
+    Next
+
+    ts.Close
+    CaptureScreenFields = found
+End Function
+
+Function PadR(s, n)
+    s = CStr(s)
+    If Len(s) >= n Then PadR = Left(s, n - 1) & " " _
+    Else PadR = s & String(n - Len(s), " ")
+End Function
